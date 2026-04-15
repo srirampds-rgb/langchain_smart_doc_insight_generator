@@ -2,12 +2,17 @@ import streamlit as st
 import tempfile
 import os
 import re
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 import shutil
+from self_rag import build_self_rag_graph
 
 # ─────────────────────────────────────────────
 # Page config
@@ -193,6 +198,21 @@ with st.sidebar:
     load_saved = st.checkbox("📂 Load previously saved ChromaDB", value=False)
 
     st.divider()
+    use_self_rag = st.checkbox("🤖 Enable Self-RAG (AI Generation)", value=False)
+    
+    # Check for API key in .env or show fallback input
+    env_api_key = os.getenv("OPENAI_API_KEY")
+    openai_api_key = env_api_key if env_api_key else ""
+    
+    if use_self_rag:
+        if not openai_api_key or openai_api_key == "your-api-key-here":
+            openai_api_key = st.text_input("OpenAI API Key", type="password", placeholder="sk-...")
+            if not openai_api_key:
+                st.warning("Please enter your OpenAI API key to use Self-RAG, or set it in the .env file.")
+        else:
+            st.success("✅ OpenAI API Key loaded from .env")
+
+    st.divider()
     st.markdown(
         """
         <div style='font-size:0.8rem;color:#64748b;'>
@@ -314,29 +334,78 @@ else:
     )
 
     if query:
-        retriever_results = vectorstore.similarity_search_with_score(query, k=top_k)
+        if not use_self_rag or not openai_api_key:
+            retriever_results = vectorstore.similarity_search_with_score(query, k=top_k)
 
-        if not retriever_results:
-            st.warning("No results found. Try a different query.")
-        else:
-            st.markdown(f"#### 📌 Top {len(retriever_results)} Relevant Sections")
-            for i, (doc, distance) in enumerate(retriever_results):
-                css_cls = score_class(distance)
-                lbl = score_label(distance)
-                highlighted = highlight_keywords(doc.page_content, query)
+            if not retriever_results:
+                st.warning("No results found. Try a different query.")
+            else:
+                st.markdown(f"#### 📌 Top {len(retriever_results)} Relevant Sections")
+                for i, (doc, distance) in enumerate(retriever_results):
+                    css_cls = score_class(distance)
+                    lbl = score_label(distance)
+                    highlighted = highlight_keywords(doc.page_content, query)
 
-                st.markdown(
-                    f"""
-                    <div class="chunk-card">
-                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.6rem;">
-                            <strong style="color:#c4b5fd;">Chunk {i+1}</strong>
-                            <span class="score-badge {css_cls}">{lbl} &nbsp;| dist: {distance:.4f}</span>
+                    st.markdown(
+                        f'''
+                        <div class="chunk-card">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.6rem;">
+                                <strong style="color:#c4b5fd;">Chunk {i+1}</strong>
+                                <span class="score-badge {css_cls}">{lbl} &nbsp;| dist: {distance:.4f}</span>
+                            </div>
+                            <div style="font-size:0.92rem;line-height:1.65;color:#cbd5e1;">{highlighted}</div>
                         </div>
-                        <div style="font-size:0.92rem;line-height:1.65;color:#cbd5e1;">{highlighted}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                        ''',
+                        unsafe_allow_html=True,
+                    )
+        else:
+            final_generation = ""
+            final_docs = []
+            
+            with st.status("🤖 Running Self-RAG Pipeline...", expanded=True) as status:
+                st.write("Initializing Self-RAG State Graph...")
+                graph = build_self_rag_graph(api_key=openai_api_key, vectorstore=vectorstore, k=top_k)
+                
+                state = {
+                    "question": query,
+                    "messages": []
+                }
+                
+                try:
+                    # langgraph limits iterations to default 25 to prevent infinite loops
+                    for event in graph.stream(state):
+                        for node, state_update in event.items():
+                            if "messages" in state_update and state_update["messages"]:
+                                latest_msg = state_update["messages"][-1]
+                                st.write(f"✓ **{latest_msg['step']}**: {latest_msg['info']}")
+                                
+                            if "generation" in state_update:
+                                final_generation = state_update["generation"]
+                            if "filtered_documents" in state_update:
+                                final_docs = state_update["filtered_documents"]
+                                
+                    status.update(label="Self-RAG Pipeline Complete!", state="complete", expanded=False)
+                except Exception as e:
+                    status.update(label="Self-RAG Pipeline failed.", state="error")
+                    st.error(f"Error running pipeline: {e}")
+            
+            if final_generation:
+                st.markdown("### 💡 AI Generated Answer")
+                st.info(final_generation)
+                
+                if final_docs:
+                    with st.expander(f"📌 View {len(final_docs)} Verified Source chunks"):
+                        for i, doc in enumerate(final_docs):
+                            highlighted = highlight_keywords(doc.page_content, query)
+                            st.markdown(
+                                f'''
+                                <div class="chunk-card">
+                                    <strong style="color:#c4b5fd;">Source {i+1}</strong>
+                                    <div style="font-size:0.92rem;line-height:1.65;color:#cbd5e1;margin-top:8px;">{highlighted}</div>
+                                </div>
+                                ''',
+                                unsafe_allow_html=True,
+                            )
 
 # ─────────────────────────────────────────────
 # Footer

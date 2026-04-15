@@ -7,3 +7,8 @@ langchain-chroma
 sentence-transformers
 pypdf
 torch
+langgraph
+langchain-openai
+python-dotenv
+torchvision
+
